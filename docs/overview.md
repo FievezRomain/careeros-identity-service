@@ -14,6 +14,22 @@ User identity, sessions, roles and authorization decisions.
 - Outputs: Short-lived identity claims and account lifecycle events.
 - Dependencies: External identity providers only through configured adapters.
 
+## Private account export
+
+`GET /v1/account/export` requires `account:export` and returns a private ZIP
+attachment for the authenticated account and tenant. Identity reads Profile,
+Job, Resume, Application and Communication through their owned endpoints using
+the caller's bearer token. Grant their documented read scopes to callers using
+the archive. Archive entries include immutable opportunity versions, resume
+manifests and verified PDF/DOCX bytes, application history and receipts, and
+message versions and notification settings and history. The archive is
+assembled in memory and expires with the request.
+
+Set `ACCOUNT_EXPORT_ENDPOINTS` to an object with `profile`, `job`, `resume`,
+`application` and `communication` service base URLs. HTTPS and local loopback
+are supported. An incomplete contribution fails the export. An archive that
+exceeds the 128 MiB source-data budget returns `413`.
+
 ## Contract rules
 
 - APIs and events are versioned.

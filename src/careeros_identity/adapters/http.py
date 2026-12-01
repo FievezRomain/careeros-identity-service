@@ -2,16 +2,24 @@
 
 import json
 import logging
+from threading import BoundedSemaphore
 from typing import Annotated, Literal, cast
 from uuid import uuid4
 
 from fastapi import FastAPI, HTTPException, Request, Response, Security, status
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field
+from pydantic import AnyHttpUrl, BaseModel, ConfigDict, Field, SecretStr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 from starlette.middleware.base import RequestResponseEndpoint
 
+from careeros_identity.adapters.account_export import ExportEndpoints, HttpAccountExport
 from careeros_identity.adapters.auth import JwtTokenVerifier, SigningKeyResolver
+from careeros_identity.application.account_export import (
+    ExportAccount,
+    ExportDenied,
+    ExportTooLarge,
+    ExportUnavailable,
+)
 from careeros_identity.application.authentication import (
     AccountContext,
     TokenValidationError,
@@ -42,6 +50,7 @@ class Settings(BaseSettings):
     oidc_issuer: AnyHttpUrl
     oidc_audience: str = Field(min_length=1)
     oidc_jwks_url: AnyHttpUrl
+    account_export_endpoints: ExportEndpoints | None = None
 
 
 class HealthResponse(BaseModel):
@@ -107,6 +116,12 @@ def create_app(
         issuer=str(validated_settings.oidc_issuer),
         audience=validated_settings.oidc_audience,
     )
+    export = ExportAccount(
+        HttpAccountExport(validated_settings.account_export_endpoints)
+        if validated_settings.account_export_endpoints is not None
+        else None
+    )
+    export_slots = BoundedSemaphore(2)
 
     @application.middleware("http")
     async def correlation_middleware(
@@ -138,5 +153,48 @@ def create_app(
     @application.get("/ready", response_model=HealthResponse, tags=["operations"])
     async def ready() -> HealthResponse:
         return HealthResponse.model_validate(readiness_status())
+
+    @application.get(
+        "/v1/account/export",
+        response_class=Response,
+        responses={
+            200: {
+                "content": {"application/zip": {"schema": {"type": "string", "format": "binary"}}}
+            },
+            401: {"description": "A valid bearer token is required."},
+            403: {"description": "The account:export scope is required."},
+            413: {"description": "The archive exceeds the export size limit."},
+            503: {"description": "A complete account export is temporarily unavailable."},
+        },
+    )
+    def export_account(
+        request: Request,
+        credentials: Annotated[HTTPAuthorizationCredentials | None, Security(BEARER)],
+    ) -> Response:
+        if credentials is None:
+            raise _unauthenticated()
+        actor = require_account_context(request, credentials)
+        if not export_slots.acquire(blocking=False):
+            raise HTTPException(503, detail={"code": "EXPORT_UNAVAILABLE"})
+        try:
+            archive = export.execute(
+                actor, SecretStr(credentials.credentials), request.state.correlation_id
+            )
+        except ExportDenied:
+            raise HTTPException(403, detail={"code": "EXPORT_DENIED"}) from None
+        except ExportTooLarge:
+            raise HTTPException(413, detail={"code": "EXPORT_TOO_LARGE"}) from None
+        except ExportUnavailable:
+            raise HTTPException(503, detail={"code": "EXPORT_UNAVAILABLE"}) from None
+        finally:
+            export_slots.release()
+        return Response(
+            content=archive,
+            media_type="application/zip",
+            headers={
+                "Cache-Control": "no-store",
+                "Content-Disposition": 'attachment; filename="careeros-account.zip"',
+            },
+        )
 
     return application
